@@ -6,13 +6,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use zellij_tile::prelude::*;
 
-use prs::{parse, truncate, Pr, Tab, Tone, QUERY};
+use prs::{fill, parse, truncate, Pr, Tab, Tone, QUERY};
 
 /// Context keys of `run_command`; results come back asynchronously with the same context.
 const COMMAND: &str = "command";
 const TAB: &str = "tab";
 const SEARCH: &str = "search";
 const OPEN: &str = "open";
+const ACTION: &str = "action";
+const LABEL: &str = "label";
+
+/// Keys the plugin uses itself; `command_<key>` can't take them.
+const RESERVED_KEYS: &str = "qrohjklgG123";
+
+/// A command run for the selected PR on a key, from `command_<key>` and `label_<key>`.
+struct Action {
+    key: char,
+    command: String,
+    label: String,
+}
 
 const DEFAULT_SIZE_PERCENT: usize = 80;
 const DEFAULT_REFRESH_SECONDS: i64 = 300;
@@ -58,6 +70,7 @@ struct State {
     refresh_seconds: i64,
     /// Command that opens a URL in the browser.
     open_command: String,
+    actions: Vec<Action>,
 
     permissions_granted: bool,
     me: String,
@@ -87,6 +100,7 @@ impl Default for State {
             size: Some(DEFAULT_SIZE_PERCENT),
             refresh_seconds: DEFAULT_REFRESH_SECONDS,
             open_command: "open".to_owned(),
+            actions: vec![],
             permissions_granted: false,
             me: String::new(),
             tab: Tab::Authored,
@@ -130,6 +144,20 @@ impl ZellijPlugin for State {
         }
         if let Some(command) = setting("open_command") {
             self.open_command = command;
+        }
+        for (key, command) in &configuration {
+            let Some(name) = key.strip_prefix("command_") else { continue };
+            let mut chars = name.chars();
+            let (Some(key), None) = (chars.next(), chars.next()) else {
+                self.notice = Some(format!("Ignoring command_{name}: use one character after command_"));
+                continue;
+            };
+            if RESERVED_KEYS.contains(key) {
+                self.notice = Some(format!("Ignoring command_{key}: {key} is one of the plugin's own keys"));
+                continue;
+            }
+            let label = setting(&format!("label_{key}")).unwrap_or_else(|| command.clone());
+            self.actions.push(Action { key, command: command.clone(), label });
         }
         if let Some(tab) = setting("tab") {
             match Tab::from_name(&tab) {
@@ -210,8 +238,12 @@ impl ZellijPlugin for State {
         let width = cols.saturating_sub(2);
         self.render_tabs(width);
 
-        let help = "←/→ tab · ↑/↓ move · enter open · r refresh · q close";
-        print_text_with_coordinates(Text::from(help).dim_all(), 1, rows.saturating_sub(1), Some(width), None);
+        let mut help = "←/→ tab · ↑/↓ move · enter open".to_owned();
+        for action in &self.actions {
+            help.push_str(&format!(" · {} {}", action.key, action.label));
+        }
+        help.push_str(" · r refresh · q close");
+        print_text_with_coordinates(Text::from(&help).dim_all(), 1, rows.saturating_sub(1), Some(width), None);
         let tab = &self.tabs[self.tab.index()];
         if let (Some(error), Some(_)) = (&tab.error, &tab.prs) {
             // A failed refresh keeps the last results; say why they are not current.
@@ -390,6 +422,14 @@ impl State {
             Some(OPEN) if exit_code != Some(0) => {
                 self.notice = Some(format!("Could not open the PR: {}", last_line(&stderr)));
             },
+            Some(ACTION) if exit_code != Some(0) => {
+                let label = context.get(LABEL).map(String::as_str).unwrap_or("command");
+                let reason = match last_line(&stderr) {
+                    "" => last_line(&stdout),
+                    line => line,
+                };
+                self.notice = Some(format!("{label} failed: {reason}"));
+            },
             _ => {},
         }
     }
@@ -552,6 +592,22 @@ impl State {
         false
     }
 
+    /// Run the action bound to `key` for the selected PR, through `sh -c` from the home folder.
+    fn run_action(&mut self, key: char) -> bool {
+        let state = &self.tabs[self.tab.index()];
+        let Some(pr) = state.prs.as_ref().and_then(|p| p.get(state.selected)) else {
+            return false;
+        };
+        let Some(action) = self.actions.iter().find(|a| a.key == key) else {
+            return false;
+        };
+        let command = fill(&action.command, pr);
+        let context = BTreeMap::from([(COMMAND.to_owned(), ACTION.to_owned()), (LABEL.to_owned(), action.label.clone())]);
+        self.notice = Some(format!("{}: {}", action.label, pr.reference()));
+        run_command(&["sh", "-c", &command], context);
+        true
+    }
+
     fn handle_key(&mut self, key: KeyWithModifier) -> bool {
         let page = self.body_height.max(1) as isize;
         if key.is_key_with_shift_modifier(BareKey::Tab) {
@@ -578,6 +634,7 @@ impl State {
             BareKey::Home | BareKey::Char('g') => self.move_selection(isize::MIN / 2),
             BareKey::End | BareKey::Char('G') => self.move_selection(isize::MAX / 2),
             BareKey::Enter | BareKey::Char('o') => self.open_selected(),
+            BareKey::Char(c) if self.actions.iter().any(|a| a.key == c) => self.run_action(c),
             BareKey::Char('r') => {
                 for tab in Tab::ALL {
                     self.fetch(tab, true);

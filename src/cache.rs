@@ -2,13 +2,17 @@
 //! plugin location for all sessions, so one session's fetch serves the others, and a new session
 //! renders the lists before it fetches anything.
 //!
-//! Each tab has `<Tab>.json`: the fetch time in seconds on the first line, then `gh`'s raw
-//! answer, so every instance applies its own `ignore_authors`. `<Tab>.lock` holds the start time
-//! of a fetch in progress, so sessions don't all fetch the same tab at once.
+//! Each tab has `<Tab>-<query>.json`: the fetch time in seconds on the first line, then `gh`'s raw
+//! answer, so every instance applies its own `ignore_authors`. `<Tab>-<query>.lock` holds the
+//! start time of a fetch in progress, so sessions don't all fetch the same tab at once.
+//!
+//! `<query>` is a hash of the GraphQL query. Sessions keep running the plugin build they started
+//! with, so after an update old and new builds share the folder; with the hash in the name each
+//! only reads answers to its own query, and fields a newer query added are never missing.
 
 use std::fs;
 
-use crate::prs::Tab;
+use crate::prs::{Tab, QUERY};
 
 const DIR: &str = "/cache";
 
@@ -16,7 +20,12 @@ const DIR: &str = "/cache";
 pub const LOCK_SECONDS: i64 = 60;
 
 fn path(tab: Tab, extension: &str) -> String {
-    format!("{DIR}/{tab:?}.{extension}")
+    format!("{DIR}/{tab:?}-{:016x}.{extension}", fnv1a(QUERY))
+}
+
+/// FNV-1a: stable across builds and Rust versions, unlike `DefaultHasher`.
+fn fnv1a(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
 }
 
 pub fn encode(fetched_at: i64, response: &str) -> String {
@@ -67,6 +76,13 @@ mod tests {
     fn round_trips_the_fetch_time_and_answer() {
         let encoded = encode(1_796_025_939, "{\"data\":\n{}}");
         assert_eq!(decode(&encoded), Some((1_796_025_939, "{\"data\":\n{}}")));
+    }
+
+    #[test]
+    fn names_files_after_the_query() {
+        assert_eq!(fnv1a(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a("a"), 0xaf63_dc4c_8601_ec8c);
+        assert!(path(Tab::Authored, "json").starts_with("/cache/Authored-"));
     }
 
     #[test]

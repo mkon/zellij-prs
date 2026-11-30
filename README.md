@@ -20,6 +20,8 @@ for all sessions (on macOS `~/Library/Caches/org.Zellij-Contributors.Zellij/file
 wasm>/plugin_cache`; see `src/cache.rs`):
 
 - On load and when shown, the plugin shows the cached results, before it fetches anything.
+- File names include a hash of the GraphQL query, so sessions still running an older build
+  (with a different query) never feed this one answers that lack fields.
 - Every 30 seconds it takes newer results another session wrote, and fetches a tab only when the
   cache is older than `refresh` and no other session is fetching it (a lock file, 60 seconds).
 - `r` fetches all tabs at once; a failed fetch keeps the last results and shows the error.
@@ -50,6 +52,8 @@ cargo test --target aarch64-apple-darwin
 | `tab`            | Tab shown first: `Authored`, `Assigned` or `ReviewRequested` (default `Authored`) |
 | `open_command`   | Command that opens a PR URL (default `open`)                                 |
 | `size`           | Width and height of the floating pane in percent, centred (default `80`; `default` keeps Zellij's size) |
+| `command_<key>`  | Shell command run for the selected PR on `<key>` (see Actions)               |
+| `label_<key>`    | Name of that command in the help line (default: the command)                 |
 
 ```kdl
 load_plugins {
@@ -74,6 +78,19 @@ keybinds {
 The plugin settings must be the same in both places: `LaunchOrFocusPlugin` only reuses the
 background instance when location and settings match.
 
+## Actions
+
+`command_<key>` binds a one-character key to a shell command for the selected PR, run with
+`sh -c` from the home folder. These placeholders are filled in, each quoted for the shell (so
+don't quote them again): `{owner}`, `{repo}`, `{number}`, `{url}`, `{branch}`, `{author}`,
+`{title}`. The plugin's own keys (`q r o h j k l g G 1 2 3`) can't be bound. When the command
+fails, its last line of output is shown.
+
+```kdl
+command_c "review-pr {owner}/{repo} {number}"
+label_c "review"
+```
+
 ## Keys
 
 | key                         | action                         |
@@ -83,3 +100,4 @@ background instance when location and settings match.
 | `Enter`, `o`, click on the selected row | open the PR in the browser |
 | `r`                         | refresh now                    |
 | `q`, `Esc`                  | hide (keeps the data)          |
+| a `command_<key>` key       | run that action for the PR     |

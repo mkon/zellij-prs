@@ -13,8 +13,8 @@ query($q: String!) {
   search(query: $q, type: ISSUE, first: 50) {
     nodes {
       ... on PullRequest {
-        number title url isDraft mergeable mergeStateStatus reviewDecision
-        repository { name }
+        number title url isDraft mergeable mergeStateStatus reviewDecision headRefName
+        repository { name owner { login } }
         author { __typename login }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
         timelineItems(last: 10, itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW, PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT, REVIEW_REQUESTED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
@@ -85,11 +85,13 @@ pub enum Tone {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pr {
+    pub owner: String,
     pub repo: String,
     pub number: u64,
     pub title: String,
     pub url: String,
     pub author: String,
+    pub branch: String,
     pub draft: bool,
     pub review: Option<String>,
     pub checks: Option<String>,
@@ -188,6 +190,7 @@ struct Node {
     mergeable: Option<String>,
     merge_state_status: Option<String>,
     review_decision: Option<String>,
+    head_ref_name: Option<String>,
     repository: Option<Repository>,
     author: Option<Actor>,
     commits: Option<Commits>,
@@ -202,6 +205,7 @@ struct Login {
 #[derive(Deserialize)]
 struct Repository {
     name: String,
+    owner: Option<Login>,
 }
 
 #[derive(Deserialize)]
@@ -390,12 +394,15 @@ pub fn parse(json: &str, ignore_authors: &[String]) -> Result<(String, Vec<Pr>),
                 .into_iter()
                 .filter_map(|event| event.action(ignore_authors))
                 .max_by(|a, b| a.at.cmp(&b.at));
+            let repository = node.repository?;
             Some(Pr {
-                repo: node.repository?.name,
+                owner: repository.owner.map(|o| o.login).unwrap_or_default(),
+                repo: repository.name,
                 number: node.number?,
                 title: node.title.unwrap_or_default(),
                 url: node.url?,
                 author: author.login,
+                branch: node.head_ref_name.unwrap_or_default(),
                 draft: node.is_draft.unwrap_or(false),
                 review: node.review_decision,
                 checks: node
@@ -410,6 +417,54 @@ pub fn parse(json: &str, ignore_authors: &[String]) -> Result<(String, Vec<Pr>),
         })
         .collect();
     Ok((me, prs))
+}
+
+// ---- actions ----
+
+/// `template` with `{owner}`, `{repo}`, `{number}`, `{url}`, `{branch}`, `{author}` and `{title}`
+/// replaced by the PR's values, each quoted for `sh`, so a title can't break the command.
+pub fn fill(template: &str, pr: &Pr) -> String {
+    let number = pr.number.to_string();
+    let value = |name: &str| match name {
+        "owner" => Some(shell_quote(&pr.owner)),
+        "repo" => Some(shell_quote(&pr.repo)),
+        "number" => Some(number.clone()),
+        "url" => Some(shell_quote(&pr.url)),
+        "branch" => Some(shell_quote(&pr.branch)),
+        "author" => Some(shell_quote(&pr.author)),
+        "title" => Some(shell_quote(&pr.title)),
+        _ => None,
+    };
+    // One pass over the template, so a value that contains "{title}" is not replaced again.
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        match after.find('}').and_then(|close| Some((close, value(&after[..close])?))) {
+            Some((close, value)) => {
+                out.push_str(&value);
+                rest = &after[close + 1..];
+            },
+            None => {
+                out.push('{');
+                rest = after;
+            },
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `value` as one `sh` word. Plain values stay as they are, so `{owner}/{repo}` reads `o/r`.
+fn shell_quote(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:#@+=,%".contains(c));
+    if plain {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
 }
 
 // ---- time ----
@@ -526,6 +581,21 @@ mod tests {
         assert_eq!(age(7_200), "2h");
         assert_eq!(age(3 * 86_400), "3d");
         assert_eq!(age(30 * 86_400), "4w");
+    }
+
+    #[test]
+    fn fills_action_templates_with_quoted_values() {
+        let mut pr = parse(SAMPLE, &[]).unwrap().1.remove(0);
+        pr.owner = "acme".into();
+        pr.branch = "mkon/thing".into();
+        assert_eq!(
+            fill("review-pr {owner}/{repo} {number}", &pr),
+            "review-pr acme/backend 6399"
+        );
+        pr.title = "It's a \"title\"; rm -rf /".into();
+        assert_eq!(fill("echo {title}", &pr), "echo 'It'\\''s a \"title\"; rm -rf /'");
+        pr.branch = "{title}".into();
+        assert_eq!(fill("git switch {branch} # {unknown}", &pr), "git switch '{title}' # {unknown}");
     }
 
     #[test]
