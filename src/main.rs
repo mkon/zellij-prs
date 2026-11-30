@@ -1,3 +1,4 @@
+mod cache;
 mod prs;
 
 use std::collections::BTreeMap;
@@ -14,7 +15,9 @@ const SEARCH: &str = "search";
 const OPEN: &str = "open";
 
 const DEFAULT_SIZE_PERCENT: usize = 80;
-const DEFAULT_REFRESH_SECONDS: f64 = 300.0;
+const DEFAULT_REFRESH_SECONDS: i64 = 300;
+/// How often the cache is checked for another session's results and for staleness.
+const POLL_SECONDS: f64 = 30.0;
 const MIN_TITLE_WIDTH: usize = 12;
 
 /// A floating pane `percent` wide and high, centred on the screen.
@@ -49,7 +52,8 @@ struct State {
     ignore_authors: Vec<String>,
     /// Width and height of the floating pane, in percent of the screen; `None` leaves Zellij's.
     size: Option<usize>,
-    refresh_seconds: f64,
+    /// Age at which cached results are fetched again; 0 fetches only on `r`.
+    refresh_seconds: i64,
     /// Command that opens a URL in the browser.
     open_command: String,
 
@@ -66,8 +70,6 @@ struct State {
     body_height: usize,
     /// Columns of each tab's ribbon at the last render, for mouse clicks.
     tab_spans: Vec<(usize, usize)>,
-    /// From `Visible` events; `None` until the first one.
-    visible: Option<bool>,
     /// The pane is sized once; after that it stays where the user puts it.
     sized: bool,
 }
@@ -88,7 +90,6 @@ impl Default for State {
             body_top: 0,
             body_height: 0,
             tab_spans: vec![],
-            visible: None,
             sized: false,
         }
     }
@@ -114,8 +115,8 @@ impl ZellijPlugin for State {
             },
         };
         if let Some(seconds) = setting("refresh") {
-            match seconds.parse::<f64>() {
-                Ok(s) if s >= 0.0 => self.refresh_seconds = s,
+            match seconds.parse::<i64>() {
+                Ok(s) if s >= 0 => self.refresh_seconds = s,
                 _ => self.notice = Some(format!("Ignoring refresh {seconds:?}: use seconds, 0 turns it off")),
             }
         }
@@ -142,7 +143,11 @@ impl ZellijPlugin for State {
             EventType::Timer,
             EventType::ModeUpdate,
             EventType::Visible,
+            EventType::PaneUpdate,
         ]);
+        // Reading /cache needs no permission, so the lists show before anything is fetched.
+        self.load_cache();
+        set_timeout(POLL_SECONDS);
     }
 
     fn update(&mut self, event: Event) -> bool {
@@ -151,13 +156,7 @@ impl ZellijPlugin for State {
                 self.permissions_granted = true;
                 let plugin_id = get_plugin_ids().plugin_id;
                 rename_plugin_pane(plugin_id, "Pull requests");
-                if self.visible != Some(false) {
-                    self.resize();
-                }
-                self.fetch_all();
-                if self.refresh_seconds > 0.0 {
-                    set_timeout(self.refresh_seconds);
-                }
+                self.fetch_stale();
                 true
             },
             Event::PermissionRequestResult(PermissionStatus::Denied) => {
@@ -169,18 +168,23 @@ impl ZellijPlugin for State {
                 true
             },
             Event::Timer(_) => {
-                self.fetch_all();
-                set_timeout(self.refresh_seconds);
-                true
+                let changed = self.load_cache();
+                self.fetch_stale();
+                set_timeout(POLL_SECONDS);
+                changed
             },
-            // Started from load_plugins, the plugin has no floating pane to size until it is
-            // first shown.
-            Event::Visible(visible) => {
-                self.visible = Some(visible);
-                if visible {
-                    self.resize();
-                }
+            Event::PaneUpdate(manifest) => {
+                self.size_once(&manifest);
                 false
+            },
+            Event::Visible(visible) => {
+                if !visible {
+                    return false;
+                }
+                // Show what another session fetched since the last poll.
+                let changed = self.load_cache();
+                self.fetch_stale();
+                changed
             },
             Event::ModeUpdate(mode_info) => {
                 let colors = Some(mode_info.style.colors);
@@ -200,7 +204,11 @@ impl ZellijPlugin for State {
 
         let help = "←/→ tab · ↑/↓ move · enter open · r refresh · q close";
         print_text_with_coordinates(Text::from(help).dim_all(), 1, rows.saturating_sub(1), Some(width), None);
-        if let Some(notice) = &self.notice {
+        let tab = &self.tabs[self.tab.index()];
+        if let (Some(error), Some(_)) = (&tab.error, &tab.prs) {
+            // A failed refresh keeps the last results; say why they are not current.
+            print_text_with_coordinates(Text::from(error).error_color_all(), 1, rows.saturating_sub(2), Some(width), None);
+        } else if let Some(notice) = &self.notice {
             print_text_with_coordinates(Text::from(notice).color_all(1), 1, rows.saturating_sub(2), Some(width), None);
         }
 
@@ -208,9 +216,8 @@ impl ZellijPlugin for State {
         self.body_top = 3;
         self.body_height = rows.saturating_sub(self.body_top + 2);
 
-        let tab = &self.tabs[self.tab.index()];
         let message = match (&tab.prs, &tab.error, tab.loading) {
-            (_, Some(error), _) => Some(Text::from(error).error_color_all()),
+            (None, Some(error), _) => Some(Text::from(error).error_color_all()),
             (None, None, true) => Some(Text::from("Loading pull requests…")),
             (None, None, false) => Some(Text::from("Not loaded yet.")),
             (Some(prs), None, _) if prs.is_empty() => Some(Text::from("No open pull requests.").dim_all()),
@@ -224,38 +231,102 @@ impl ZellijPlugin for State {
 }
 
 impl State {
-    /// LaunchOrFocusPlugin cannot size a floating pane, so the plugin sizes itself, once.
-    fn resize(&mut self) {
-        if !self.permissions_granted || self.sized {
+    /// LaunchOrFocusPlugin cannot size a floating pane, so the plugin sizes itself, once: when its
+    /// pane first shows up floating and visible. Started from load_plugins, it is a hidden tiled
+    /// pane until it is first opened. After that it stays where the user puts it.
+    fn size_once(&mut self, manifest: &PaneManifest) {
+        if self.sized || !self.permissions_granted {
+            return;
+        }
+        let id = get_plugin_ids().plugin_id;
+        let shown_floating = manifest
+            .panes
+            .values()
+            .flatten()
+            .any(|p| p.is_plugin && p.id == id && p.is_floating && !p.is_suppressed);
+        if !shown_floating {
             return;
         }
         self.sized = true;
         if let Some(coordinates) = self.size.and_then(centered) {
-            change_floating_panes_coordinates(vec![(PaneId::Plugin(get_plugin_ids().plugin_id), coordinates)]);
+            change_floating_panes_coordinates(vec![(PaneId::Plugin(id), coordinates)]);
         }
     }
 
     // ---- fetching ----
 
-    fn fetch_all(&mut self) {
-        if !self.permissions_granted {
+    /// Take results from the shared cache that are newer than ours. True when something changed.
+    fn load_cache(&mut self) -> bool {
+        let mut changed = false;
+        for tab in Tab::ALL {
+            let Some((fetched_at, response)) = cache::read(tab) else { continue };
+            if self.tabs[tab.index()].fetched_at.is_some_and(|ours| ours >= fetched_at) {
+                continue;
+            }
+            self.apply(tab, &response, fetched_at);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Fetch the tabs whose results are older than `refresh_seconds`, unless another session is
+    /// already fetching them.
+    fn fetch_stale(&mut self) {
+        if self.refresh_seconds == 0 {
+            // Still fetch once when there is nothing at all to show.
+            for tab in Tab::ALL {
+                if self.tabs[tab.index()].fetched_at.is_none() {
+                    self.fetch(tab, false);
+                }
+            }
             return;
         }
+        let now = now();
         for tab in Tab::ALL {
-            self.fetch(tab);
+            let fresh = self.tabs[tab.index()].fetched_at.is_some_and(|at| now - at < self.refresh_seconds);
+            if !fresh {
+                self.fetch(tab, false);
+            }
         }
     }
 
-    fn fetch(&mut self, tab: Tab) {
-        let state = &mut self.tabs[tab.index()];
-        if state.loading {
+    /// `force` (the `r` key) fetches even while another session holds the lock.
+    fn fetch(&mut self, tab: Tab, force: bool) {
+        if !self.permissions_granted {
             return;
         }
+        let now = now();
+        let state = &mut self.tabs[tab.index()];
+        if state.loading || (!force && cache::locked(tab, now)) {
+            return;
+        }
+        cache::lock(tab, now);
         state.loading = true;
         let query = format!("query={QUERY}");
         let search = format!("q={}", tab.search());
         let context = BTreeMap::from([(COMMAND.to_owned(), SEARCH.to_owned()), (TAB.to_owned(), format!("{tab:?}"))]);
         run_command(&["gh", "api", "graphql", "-f", &query, "-f", &search], context);
+    }
+
+    /// Show `response` (gh's raw answer) in `tab`. False when it can't be parsed.
+    fn apply(&mut self, tab: Tab, response: &str, fetched_at: i64) -> bool {
+        match parse(response, &self.ignore_authors) {
+            Ok((me, prs)) => {
+                self.me = me;
+                let state = &mut self.tabs[tab.index()];
+                // Keep the selection on the same PR when it is still listed.
+                let selected_url = state.prs.as_ref().and_then(|p| p.get(state.selected)).map(|p| p.url.clone());
+                state.selected = selected_url.and_then(|url| prs.iter().position(|p| p.url == url)).unwrap_or(0);
+                state.prs = Some(prs);
+                state.error = None;
+                state.fetched_at = Some(fetched_at);
+                true
+            },
+            Err(error) => {
+                self.tabs[tab.index()].error = Some(error);
+                false
+            },
+        }
     }
 
     fn handle_command_result(
@@ -272,6 +343,7 @@ impl State {
                 let Some(tab) = context.get(TAB).and_then(|t| Tab::from_name(t)) else {
                     return;
                 };
+                cache::unlock(tab);
                 let state = &mut self.tabs[tab.index()];
                 state.loading = false;
                 if exit_code != Some(0) {
@@ -283,20 +355,9 @@ impl State {
                     });
                     return;
                 }
-                match parse(&stdout, &self.ignore_authors) {
-                    Ok((me, prs)) => {
-                        self.me = me;
-                        let state = &mut self.tabs[tab.index()];
-                        // Keep the selection on the same PR when it is still listed.
-                        let selected_url = state.prs.as_ref().and_then(|p| p.get(state.selected)).map(|p| p.url.clone());
-                        state.selected = selected_url
-                            .and_then(|url| prs.iter().position(|p| p.url == url))
-                            .unwrap_or(0);
-                        state.prs = Some(prs);
-                        state.error = None;
-                        state.fetched_at = Some(now());
-                    },
-                    Err(error) => self.tabs[tab.index()].error = Some(error),
+                let fetched_at = now();
+                if self.apply(tab, &stdout, fetched_at) {
+                    cache::write(tab, fetched_at, &stdout);
                 }
             },
             Some(OPEN) if exit_code != Some(0) => {
@@ -483,7 +544,9 @@ impl State {
             BareKey::End | BareKey::Char('G') => self.move_selection(isize::MAX / 2),
             BareKey::Enter | BareKey::Char('o') => self.open_selected(),
             BareKey::Char('r') => {
-                self.fetch_all();
+                for tab in Tab::ALL {
+                    self.fetch(tab, true);
+                }
                 true
             },
             _ => true,

@@ -14,9 +14,18 @@ human action (comment, review, push, force-push, review request, draft/ready) wi
 PRs and bot events (Copilot reviews, `[bot]` accounts) are left out.
 
 Data comes from one `gh api graphql` search per tab (see `QUERY` in `src/prs.rs`), so `gh` must
-be installed and logged in, and on the `PATH` of the Zellij server. A search takes a few seconds;
-the plugin refreshes all tabs on a timer and keeps its data while hidden, so start it with
-`load_plugins` and it has the lists ready when it is opened.
+be installed and logged in, and on the `PATH` of the Zellij server. A search takes a few seconds,
+so results are shared through the plugin's `/cache` folder, which Zellij keeps per plugin location
+for all sessions (on macOS `~/Library/Caches/org.Zellij-Contributors.Zellij/file:<path to the
+wasm>/plugin_cache`; see `src/cache.rs`):
+
+- On load and when shown, the plugin shows the cached results, before it fetches anything.
+- Every 30 seconds it takes newer results another session wrote, and fetches a tab only when the
+  cache is older than `refresh` and no other session is fetching it (a lock file, 60 seconds).
+- `r` fetches all tabs at once; a failed fetch keeps the last results and shows the error.
+
+Start it with `load_plugins` so a session has an instance before it is opened. The floating pane
+sizes itself (`size`) once, the first time it is shown, and stays where it is moved after that.
 
 ## Build
 
@@ -35,7 +44,7 @@ cargo test --target aarch64-apple-darwin
 | key              | meaning                                                                      |
 |------------------|------------------------------------------------------------------------------|
 | `ignore_authors` | Comma-separated logins whose PRs are left out, e.g. a CI user (default none) |
-| `refresh`        | Seconds between refreshes, `0` turns it off (default `300`)                  |
+| `refresh`        | Age in seconds at which cached results are fetched again; `0` fetches only on `r` (default `300`) |
 | `tab`            | Tab shown first: `Authored`, `Assigned` or `ReviewRequested` (default `Authored`) |
 | `open_command`   | Command that opens a PR URL (default `open`)                                 |
 | `size`           | Width and height of the floating pane in percent, centred (default `80`; `default` keeps Zellij's size) |
