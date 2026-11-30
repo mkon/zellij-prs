@@ -36,6 +36,8 @@ fn last_line(output: &str) -> &str {
     output.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim()
 }
 
+type Geometry = (usize, usize, usize, usize);
+
 #[derive(Default)]
 struct TabState {
     prs: Option<Vec<Pr>>,
@@ -70,8 +72,12 @@ struct State {
     body_height: usize,
     /// Columns of each tab's ribbon at the last render, for mouse clicks.
     tab_spans: Vec<(usize, usize)>,
-    /// The pane is sized once; after that it stays where the user puts it.
-    sized: bool,
+    /// Whether the pane was floating and visible at the last `PaneUpdate`.
+    shown: bool,
+    /// Where the pane was at the last `PaneUpdate` while shown, and where it was when it was
+    /// last hidden: x, y, columns, rows.
+    geometry: Option<Geometry>,
+    placement: Option<Geometry>,
 }
 
 impl Default for State {
@@ -90,7 +96,9 @@ impl Default for State {
             body_top: 0,
             body_height: 0,
             tab_spans: vec![],
-            sized: false,
+            shown: false,
+            geometry: None,
+            placement: None,
         }
     }
 }
@@ -174,7 +182,7 @@ impl ZellijPlugin for State {
                 changed
             },
             Event::PaneUpdate(manifest) => {
-                self.size_once(&manifest);
+                self.place(&manifest);
                 false
             },
             Event::Visible(visible) => {
@@ -231,24 +239,43 @@ impl ZellijPlugin for State {
 }
 
 impl State {
-    /// LaunchOrFocusPlugin cannot size a floating pane, so the plugin sizes itself, once: when its
-    /// pane first shows up floating and visible. Started from load_plugins, it is a hidden tiled
-    /// pane until it is first opened. After that it stays where the user puts it.
-    fn size_once(&mut self, manifest: &PaneManifest) {
-        if self.sized || !self.permissions_granted {
+    /// LaunchOrFocusPlugin cannot size a floating pane, and Zellij shows a hidden plugin again at
+    /// the default size, so the plugin places its pane each time it appears: where it was when it
+    /// was last hidden, or centred at `size` the first time. Started from load_plugins, the pane
+    /// is a hidden tiled pane until it is first opened.
+    fn place(&mut self, manifest: &PaneManifest) {
+        if !self.permissions_granted {
             return;
         }
         let id = get_plugin_ids().plugin_id;
-        let shown_floating = manifest
-            .panes
-            .values()
-            .flatten()
-            .any(|p| p.is_plugin && p.id == id && p.is_floating && !p.is_suppressed);
-        if !shown_floating {
+        let Some(pane) = manifest.panes.values().flatten().find(|p| p.is_plugin && p.id == id) else {
+            return;
+        };
+        let shown = pane.is_floating && !pane.is_suppressed;
+        let was_shown = std::mem::replace(&mut self.shown, shown);
+        if !shown {
+            if was_shown {
+                self.placement = self.geometry.take();
+            }
             return;
         }
-        self.sized = true;
-        if let Some(coordinates) = self.size.and_then(centered) {
+        if was_shown {
+            // Moved or resized by the user (or by us just before): remember it for next time.
+            self.geometry = Some((pane.pane_x, pane.pane_y, pane.pane_columns, pane.pane_rows));
+            return;
+        }
+        let coordinates = match self.placement {
+            Some((x, y, columns, rows)) => FloatingPaneCoordinates::new(
+                Some(x.to_string()),
+                Some(y.to_string()),
+                Some(columns.to_string()),
+                Some(rows.to_string()),
+                None,
+                None,
+            ),
+            None => self.size.and_then(centered),
+        };
+        if let Some(coordinates) = coordinates {
             change_floating_panes_coordinates(vec![(PaneId::Plugin(id), coordinates)]);
         }
     }

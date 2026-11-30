@@ -24,8 +24,10 @@ wasm>/plugin_cache`; see `src/cache.rs`):
   cache is older than `refresh` and no other session is fetching it (a lock file, 60 seconds).
 - `r` fetches all tabs at once; a failed fetch keeps the last results and shows the error.
 
-Start it with `load_plugins` so a session has an instance before it is opened. The floating pane
-sizes itself (`size`) once, the first time it is shown, and stays where it is moved after that.
+Start it with `load_plugins` so a session has an instance before it is opened. `LaunchOrFocusPlugin`
+can't size a floating pane (zellij-org/zellij#6032) and Zellij shows a hidden plugin again at the
+default size, so the plugin places its own pane whenever it appears: centred at `size` the first
+time, then where it was when it was last hidden. Pinning is not restored.
 
 ## Build
 
