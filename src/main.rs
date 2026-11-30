@@ -405,12 +405,18 @@ impl State {
                 Some(prs) => format!("{} {}", tab.title(), prs.len()),
                 None => tab.title().to_owned(),
             };
-            // A ribbon is its text with a padding cell and a separator arrow on each side.
-            let ribbon_width = label.chars().count() + 4;
-            let text = if tab == self.tab { Text::from(&label).selected() } else { Text::from(&label) };
-            print_ribbon_with_coordinates(text, x, 0, None, None);
-            self.tab_spans.push((x, x + ribbon_width));
-            x += ribbon_width;
+            // Plain text, not ribbons: Zellij draws a ribbon's separators on the theme's
+            // unselected background, a shade off the terminal's own.
+            let label = format!(" {label} ");
+            let label_width = label.chars().count();
+            let text = if tab == self.tab {
+                Text::from(&label).selected()
+            } else {
+                Text::from(&label).unbold_all().dim_all()
+            };
+            print_text_with_coordinates(text, x, 0, None, None);
+            self.tab_spans.push((x, x + label_width));
+            x += label_width + 1;
         }
 
         let state = &self.tabs[self.tab.index()];
@@ -477,17 +483,19 @@ impl State {
             header.push("Author");
         }
         header.extend(["Review", "CI", "Merge", "Last action"]);
-        let mut table = Table::new().add_row(header);
+        // Zellij draws table cells bold; only the PR and the status labels keep it.
+        let mut table = Table::new().add_styled_row(header.into_iter().map(|h| Text::from(h).unbold_all()).collect());
 
         for (i, (pr, (reference, author, status, last_action))) in visible.iter().zip(rows).enumerate() {
             let selected = state.offset + i == state.selected;
             let style = |text: Text| if selected { text.selected() } else { text };
+            let plain = |text: Text| style(text.unbold_all());
             let mut row = vec![
                 style(Text::from(&reference).link_all(pr.url.clone())),
-                style(Text::from(truncate(&pr.title, title_width))),
+                plain(Text::from(truncate(&pr.title, title_width))),
             ];
             if let Some(author) = author {
-                row.push(style(Text::from(author)));
+                row.push(plain(Text::from(author)));
             }
             for (text, tone) in status {
                 let text = Text::from(text);
@@ -498,7 +506,7 @@ impl State {
                     Tone::Plain => text,
                 }));
             }
-            row.push(style(Text::from(last_action).dim_all()));
+            row.push(plain(Text::from(last_action).dim_all()));
             table = table.add_styled_row(row);
         }
         print_table_with_coordinates(table, 1, 2, Some(width), Some(body_height + 1));
