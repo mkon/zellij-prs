@@ -12,7 +12,7 @@
 
 use std::fs;
 
-use crate::prs::{Tab, QUERY};
+use crate::prs::{QUERY, Tab};
 
 const DIR: &str = "/cache";
 

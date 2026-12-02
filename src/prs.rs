@@ -59,9 +59,7 @@ impl Tab {
         match self {
             Tab::Authored => "is:pr is:open archived:false sort:updated-desc author:@me",
             Tab::Assigned => "is:pr is:open archived:false sort:updated-desc assignee:@me",
-            Tab::ReviewRequested => {
-                "is:pr is:open archived:false sort:updated-desc user-review-requested:@me"
-            },
+            Tab::ReviewRequested => "is:pr is:open archived:false sort:updated-desc user-review-requested:@me",
         }
     }
 
@@ -156,7 +154,7 @@ impl Pr {
                 let who = if action.who == me { "you" } else { action.who.as_str() };
                 let ago = parse_timestamp(&action.at).map(|t| age(now - t)).unwrap_or_default();
                 format!("{who} {} · {ago}", action.what)
-            },
+            }
             None => "–".into(),
         }
     }
@@ -224,10 +222,7 @@ impl Actor {
 /// GitHub reports some bots (Copilot's reviewer, apps) as users or under an `app/` prefix.
 fn is_bot_login(login: &str) -> bool {
     let login = login.to_ascii_lowercase();
-    login.ends_with("[bot]")
-        || login.starts_with("app/")
-        || login.starts_with("copilot")
-        || login == "github-actions"
+    login.ends_with("[bot]") || login.starts_with("app/") || login.starts_with("copilot") || login == "github-actions"
 }
 
 #[derive(Deserialize)]
@@ -258,6 +253,7 @@ struct Timeline {
 
 #[derive(Deserialize)]
 #[serde(tag = "__typename")]
+#[allow(clippy::enum_variant_names, reason = "variants are GitHub's GraphQL type names")]
 enum Event {
     IssueComment {
         author: Option<Actor>,
@@ -336,7 +332,7 @@ impl Event {
                     _ => return None, // PENDING: a review not submitted yet
                 };
                 (human(author)?, what.to_owned(), submitted_at?)
-            },
+            }
             Event::PullRequestCommit { commit } => {
                 let author = commit.author?;
                 let who = author.user.map(|u| u.login).or(author.name)?;
@@ -344,10 +340,10 @@ impl Event {
                     return None;
                 }
                 (who, "pushed".to_owned(), commit.committed_date)
-            },
+            }
             Event::HeadRefForcePushedEvent { actor, created_at } => {
                 (human(actor)?, "force-pushed".to_owned(), created_at)
-            },
+            }
             Event::ReviewRequestedEvent { actor, created_at, requested_reviewer } => {
                 // Requests to bots (Copilot) are not someone waiting on a person.
                 let reviewer = requested_reviewer?;
@@ -356,13 +352,11 @@ impl Event {
                     return None;
                 }
                 (human(actor)?, format!("requested {whom}"), created_at)
-            },
-            Event::ReadyForReviewEvent { actor, created_at } => {
-                (human(actor)?, "marked ready".to_owned(), created_at)
-            },
+            }
+            Event::ReadyForReviewEvent { actor, created_at } => (human(actor)?, "marked ready".to_owned(), created_at),
             Event::ConvertToDraftEvent { actor, created_at } => {
                 (human(actor)?, "made it a draft".to_owned(), created_at)
-            },
+            }
             Event::Other => return None,
         };
         Some(Action { who, what, at })
@@ -445,11 +439,11 @@ pub fn fill(template: &str, pr: &Pr) -> String {
             Some((close, value)) => {
                 out.push_str(&value);
                 rest = &after[close + 1..];
-            },
+            }
             None => {
                 out.push('{');
                 rest = after;
-            },
+            }
         }
     }
     out.push_str(rest);
@@ -458,13 +452,8 @@ pub fn fill(template: &str, pr: &Pr) -> String {
 
 /// `value` as one `sh` word. Plain values stay as they are, so `{owner}/{repo}` reads `o/r`.
 fn shell_quote(value: &str) -> String {
-    let plain = !value.is_empty()
-        && value.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:#@+=,%".contains(c));
-    if plain {
-        value.to_owned()
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
+    let plain = !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:#@+=,%".contains(c));
+    if plain { value.to_owned() } else { format!("'{}'", value.replace('\'', "'\\''")) }
 }
 
 // ---- time ----
@@ -588,10 +577,7 @@ mod tests {
         let mut pr = parse(SAMPLE, &[]).unwrap().1.remove(0);
         pr.owner = "acme".into();
         pr.branch = "mkon/thing".into();
-        assert_eq!(
-            fill("review-pr {owner}/{repo} {number}", &pr),
-            "review-pr acme/backend 6399"
-        );
+        assert_eq!(fill("review-pr {owner}/{repo} {number}", &pr), "review-pr acme/backend 6399");
         pr.title = "It's a \"title\"; rm -rf /".into();
         assert_eq!(fill("echo {title}", &pr), "echo 'It'\\''s a \"title\"; rm -rf /'");
         pr.branch = "{title}".into();

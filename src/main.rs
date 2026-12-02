@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use zellij_tile::prelude::*;
 
-use prs::{fill, parse, truncate, Pr, Tab, Tone, QUERY};
+use prs::{Pr, QUERY, Tab, Tone, fill, parse, truncate};
 
 /// Context keys of `run_command`; results come back asynchronously with the same context.
 const COMMAND: &str = "command";
@@ -31,6 +31,9 @@ const DEFAULT_REFRESH_SECONDS: i64 = 300;
 /// How often the cache is checked for another session's results and for staleness.
 const POLL_SECONDS: f64 = 30.0;
 const MIN_TITLE_WIDTH: usize = 12;
+
+/// A table row's cells except the title: reference, author, review/CI/merge status, last action.
+type Row = (String, Option<String>, [(String, Tone); 3], String);
 
 /// A floating pane `percent` wide and high, centred on the screen.
 fn centered(percent: usize) -> Option<FloatingPaneCoordinates> {
@@ -133,7 +136,7 @@ impl ZellijPlugin for State {
                 _ => {
                     self.notice = Some(format!("Ignoring size {size:?}: use 10 to 100, or \"default\""));
                     Some(DEFAULT_SIZE_PERCENT)
-                },
+                }
             },
         };
         if let Some(seconds) = setting("refresh") {
@@ -194,25 +197,25 @@ impl ZellijPlugin for State {
                 rename_plugin_pane(plugin_id, "Pull requests");
                 self.fetch_stale();
                 true
-            },
+            }
             Event::PermissionRequestResult(PermissionStatus::Denied) => {
                 self.notice = Some("The plugin needs its permissions to work.".to_owned());
                 true
-            },
+            }
             Event::RunCommandResult(exit_code, stdout, stderr, context) => {
                 self.handle_command_result(exit_code, &stdout, &stderr, &context);
                 true
-            },
+            }
             Event::Timer(_) => {
                 let changed = self.load_cache();
                 self.fetch_stale();
                 set_timeout(POLL_SECONDS);
                 changed
-            },
+            }
             Event::PaneUpdate(manifest) => {
                 self.place(&manifest);
                 false
-            },
+            }
             Event::Visible(visible) => {
                 if !visible {
                     return false;
@@ -221,13 +224,13 @@ impl ZellijPlugin for State {
                 let changed = self.load_cache();
                 self.fetch_stale();
                 changed
-            },
+            }
             Event::ModeUpdate(mode_info) => {
                 let colors = Some(mode_info.style.colors);
                 let changed = self.colors != colors;
                 self.colors = colors;
                 changed
-            },
+            }
             Event::Key(key) => self.handle_key(key),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             _ => false,
@@ -247,7 +250,13 @@ impl ZellijPlugin for State {
         let tab = &self.tabs[self.tab.index()];
         if let (Some(error), Some(_)) = (&tab.error, &tab.prs) {
             // A failed refresh keeps the last results; say why they are not current.
-            print_text_with_coordinates(Text::from(error).error_color_all(), 1, rows.saturating_sub(2), Some(width), None);
+            print_text_with_coordinates(
+                Text::from(error).error_color_all(),
+                1,
+                rows.saturating_sub(2),
+                Some(width),
+                None,
+            );
         } else if let Some(notice) = &self.notice {
             print_text_with_coordinates(Text::from(notice).color_all(1), 1, rows.saturating_sub(2), Some(width), None);
         }
@@ -380,11 +389,11 @@ impl State {
                 state.error = None;
                 state.fetched_at = Some(fetched_at);
                 true
-            },
+            }
             Err(error) => {
                 self.tabs[tab.index()].error = Some(error);
                 false
-            },
+            }
         }
     }
 
@@ -418,10 +427,10 @@ impl State {
                 if self.apply(tab, &stdout, fetched_at) {
                     cache::write(tab, fetched_at, &stdout);
                 }
-            },
+            }
             Some(OPEN) if exit_code != Some(0) => {
                 self.notice = Some(format!("Could not open the PR: {}", last_line(&stderr)));
-            },
+            }
             Some(ACTION) if exit_code != Some(0) => {
                 let label = context.get(LABEL).map(String::as_str).unwrap_or("command");
                 let reason = match last_line(&stderr) {
@@ -429,8 +438,8 @@ impl State {
                     line => line,
                 };
                 self.notice = Some(format!("{label} failed: {reason}"));
-            },
-            _ => {},
+            }
+            _ => {}
         }
     }
 
@@ -449,11 +458,8 @@ impl State {
             // unselected background, a shade off the terminal's own.
             let label = format!(" {label} ");
             let label_width = label.chars().count();
-            let text = if tab == self.tab {
-                Text::from(&label).selected()
-            } else {
-                Text::from(&label).unbold_all().dim_all()
-            };
+            let text =
+                if tab == self.tab { Text::from(&label).selected() } else { Text::from(&label).unbold_all().dim_all() };
             print_text_with_coordinates(text, x, 0, None, None);
             self.tab_spans.push((x, x + label_width));
             x += label_width + 1;
@@ -490,7 +496,7 @@ impl State {
         let visible = &prs[state.offset..(state.offset + body_height).min(prs.len())];
 
         // Cells per row except the title, which gets the width that is left.
-        let rows: Vec<(String, Option<String>, [(String, Tone); 3], String)> = visible
+        let rows: Vec<Row> = visible
             .iter()
             .map(|pr| {
                 (
@@ -501,7 +507,7 @@ impl State {
                 )
             })
             .collect();
-        let column_width = |header: &str, cell: &dyn Fn(&(String, Option<String>, [(String, Tone); 3], String)) -> usize| {
+        let column_width = |header: &str, cell: &dyn Fn(&Row) -> usize| {
             rows.iter().map(cell).max().unwrap_or(0).max(header.chars().count())
         };
         let mut fixed = column_width("PR", &|r| r.0.chars().count())
@@ -602,7 +608,8 @@ impl State {
             return false;
         };
         let command = fill(&action.command, pr);
-        let context = BTreeMap::from([(COMMAND.to_owned(), ACTION.to_owned()), (LABEL.to_owned(), action.label.clone())]);
+        let context =
+            BTreeMap::from([(COMMAND.to_owned(), ACTION.to_owned()), (LABEL.to_owned(), action.label.clone())]);
         self.notice = Some(format!("{}: {}", action.label, pr.reference()));
         run_command(&["sh", "-c", &command], context);
         true
@@ -621,7 +628,7 @@ impl State {
             BareKey::Esc | BareKey::Char('q') => {
                 hide_self();
                 false
-            },
+            }
             BareKey::Tab | BareKey::Right | BareKey::Char('l') => self.step_tab(true),
             BareKey::Left | BareKey::Char('h') => self.step_tab(false),
             BareKey::Char('1') => self.switch_tab(Tab::Authored),
@@ -640,7 +647,7 @@ impl State {
                     self.fetch(tab, true);
                 }
                 true
-            },
+            }
             _ => true,
         }
     }
@@ -653,7 +660,7 @@ impl State {
                 let (line, column) = (line.max(0) as usize, column);
                 if line == 0 {
                     let hit = self.tab_spans.iter().position(|(start, end)| (*start..*end).contains(&column));
-                    return hit.map_or(false, |i| self.switch_tab(Tab::ALL[i]));
+                    return hit.is_some_and(|i| self.switch_tab(Tab::ALL[i]));
                 }
                 if line < self.body_top || line >= self.body_top + self.body_height {
                     return false;
@@ -669,7 +676,7 @@ impl State {
                 }
                 self.tabs[self.tab.index()].selected = index;
                 true
-            },
+            }
             _ => false,
         }
     }
