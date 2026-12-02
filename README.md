@@ -1,6 +1,6 @@
 # zellij-prs
 
-A Zellij plugin with an overview of my open GitHub pull requests, in three tabs:
+A Zellij plugin showing your open GitHub pull requests, in three tabs:
 
 | tab              | search                          |
 |------------------|---------------------------------|
@@ -31,7 +31,19 @@ can't size a floating pane (zellij-org/zellij#6032) and Zellij shows a hidden pl
 default size, so the plugin places its own pane whenever it appears: centred at `size` the first
 time, then where it was when it was last hidden. Pinning is not restored.
 
+## Install
+
+```sh
+rustup target add wasm32-wasip1
+cargo install --git https://github.com/mkon/zellij-prs --target wasm32-wasip1
+```
+
+This builds the latest `main` and installs the plugin as `~/.cargo/bin/zellij-prs.wasm`, the
+location the configuration below uses. Run the install again with `--force` to update.
+
 ## Build
+
+In a clone, the target and toolchain come from the repository's config:
 
 ```sh
 cargo build --release
@@ -40,7 +52,7 @@ cargo build --release
 The plugin is `target/wasm32-wasip1/release/zellij-prs.wasm`. Unit tests run natively:
 
 ```sh
-cargo test --target aarch64-apple-darwin
+cargo test --target "$(rustc --print host-tuple)"
 ```
 
 ## Configuration
@@ -87,8 +99,8 @@ don't quote them again): `{owner}`, `{repo}`, `{number}`, `{url}`, `{branch}`, `
 fails, its last line of output is shown.
 
 ```kdl
-command_c "review-pr {owner}/{repo} {number}"
-label_c "review"
+command_a "gh pr review {number} --repo {owner}/{repo} --approve"
+label_a "approve"
 ```
 
 ## Keys
