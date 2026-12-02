@@ -1,0 +1,4 @@
+# cargo-deny checks the dependency graph of the plugin as shipped: the wasm build only.
+# Dependencies that exist for other targets (zellij-utils pulls in rusqlite natively) aren't in it.
+[graph]
+targets = ["wasm32-wasip1"]
