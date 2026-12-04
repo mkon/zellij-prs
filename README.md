@@ -28,8 +28,8 @@ wasm>/plugin_cache`; see `src/cache.rs`):
 
 Start it with `load_plugins` so a session has an instance before it is opened. `LaunchOrFocusPlugin`
 can't size a floating pane (zellij-org/zellij#6032) and Zellij shows a hidden plugin again at the
-default size, so the plugin places its own pane whenever it appears: centred at `size` the first
-time, then where it was when it was last hidden. Pinning is not restored.
+default size, so the plugin places its own pane whenever it appears: centred at `width` and
+`height` the first time, then where it was when it was last hidden. Pinning is not restored.
 
 ## Install
 
@@ -64,6 +64,7 @@ cargo test --target "$(rustc --print host-tuple)"
 | `tab`            | Tab shown first: `Authored`, `Assigned` or `ReviewRequested` (default `Authored`) |
 | `open_command`   | Command that opens a PR URL (default `open`)                                 |
 | `size`           | Width and height of the floating pane in percent, centred (default `80`; `default` keeps Zellij's size) |
+| `width`, `height` | Width or height alone, in percent or `default` (default: `size`)            |
 | `command_<key>`  | Shell command run for the selected PR on `<key>` (see Actions)               |
 | `label_<key>`    | Name of that command in the help line (default: the command)                 |
 

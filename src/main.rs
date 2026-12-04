@@ -35,11 +35,15 @@ const MIN_TITLE_WIDTH: usize = 12;
 /// A table row's cells except the title: reference, author, review/CI/merge status, last action.
 type Row = (String, Option<String>, [(String, Tone); 3], String);
 
-/// A floating pane `percent` wide and high, centred on the screen.
-fn centered(percent: usize) -> Option<FloatingPaneCoordinates> {
-    let offset = format!("{}%", (100 - percent) / 2);
-    let size = format!("{percent}%");
-    FloatingPaneCoordinates::new(Some(offset.clone()), Some(offset), Some(size.clone()), Some(size), None, None)
+/// A floating pane centred on the screen, `width` and `height` in percent of it; `None` keeps
+/// Zellij's size in that direction.
+fn centered(width: Option<usize>, height: Option<usize>) -> Option<FloatingPaneCoordinates> {
+    if width.is_none() && height.is_none() {
+        return None;
+    }
+    let offset = |percent: Option<usize>| percent.map(|p| format!("{}%", (100 - p) / 2));
+    let size = |percent: Option<usize>| percent.map(|p| format!("{p}%"));
+    FloatingPaneCoordinates::new(offset(width), offset(height), size(width), size(height), None, None)
 }
 
 fn now() -> i64 {
@@ -68,7 +72,8 @@ struct State {
     /// Logins whose PRs are left out (e.g. a CI user that opens PRs), compared case-insensitively.
     ignore_authors: Vec<String>,
     /// Width and height of the floating pane, in percent of the screen; `None` leaves Zellij's.
-    size: Option<usize>,
+    width: Option<usize>,
+    height: Option<usize>,
     /// Age at which cached results are fetched again; 0 fetches only on `r`.
     refresh_seconds: i64,
     /// Command that opens a URL in the browser.
@@ -100,7 +105,8 @@ impl Default for State {
     fn default() -> Self {
         State {
             ignore_authors: vec![],
-            size: Some(DEFAULT_SIZE_PERCENT),
+            width: Some(DEFAULT_SIZE_PERCENT),
+            height: Some(DEFAULT_SIZE_PERCENT),
             refresh_seconds: DEFAULT_REFRESH_SECONDS,
             open_command: "open".to_owned(),
             actions: vec![],
@@ -128,17 +134,20 @@ impl ZellijPlugin for State {
         self.ignore_authors = setting("ignore_authors")
             .map(|v| v.split(',').map(|a| a.trim().to_owned()).filter(|a| !a.is_empty()).collect())
             .unwrap_or_default();
-        self.size = match setting("size").as_deref() {
-            None => Some(DEFAULT_SIZE_PERCENT),
+        let mut percent = |key: &str, default: Option<usize>| match setting(key).as_deref() {
+            None => default,
             Some("default") => None,
-            Some(size) => match size.trim_end_matches('%').trim().parse::<usize>() {
+            Some(value) => match value.trim_end_matches('%').trim().parse::<usize>() {
                 Ok(percent) if (10..=100).contains(&percent) => Some(percent),
                 _ => {
-                    self.notice = Some(format!("Ignoring size {size:?}: use 10 to 100, or \"default\""));
-                    Some(DEFAULT_SIZE_PERCENT)
+                    self.notice = Some(format!("Ignoring {key} {value:?}: use 10 to 100, or \"default\""));
+                    default
                 }
             },
         };
+        let size = percent("size", Some(DEFAULT_SIZE_PERCENT));
+        self.width = percent("width", size);
+        self.height = percent("height", size);
         if let Some(seconds) = setting("refresh") {
             match seconds.parse::<i64>() {
                 Ok(s) if s >= 0 => self.refresh_seconds = s,
@@ -314,7 +323,7 @@ impl State {
                 None,
                 None,
             ),
-            None => self.size.and_then(centered),
+            None => centered(self.width, self.height),
         };
         if let Some(coordinates) = coordinates {
             change_floating_panes_coordinates(vec![(PaneId::Plugin(id), coordinates)]);
