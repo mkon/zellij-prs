@@ -4,13 +4,14 @@
 
 use serde::Deserialize;
 
-/// One `gh api graphql` call per tab. The search returns up to 50 open PRs, newest activity
+/// One `gh api graphql` call per tab. The search (GitHub's advanced search, which understands `OR`
+/// and parentheses) returns up to 50 open PRs, newest activity
 /// first, with what the table needs: review decision, CI rollup of the head commit, merge state
 /// and the last few timeline events (bots are skipped when picking the "last action").
 pub const QUERY: &str = r#"
 query($q: String!) {
   viewer { login }
-  search(query: $q, type: ISSUE, first: 50) {
+  search(query: $q, type: ISSUE_ADVANCED, first: 50) {
     nodes {
       ... on PullRequest {
         number title url isDraft mergeable mergeStateStatus reviewDecision headRefName
@@ -49,17 +50,21 @@ impl Tab {
         match self {
             Tab::Authored => "Authored",
             Tab::Assigned => "Assigned",
-            Tab::ReviewRequested => "Review requested",
+            Tab::ReviewRequested => "Reviews",
         }
     }
 
-    /// GitHub search query. `user-review-requested` leaves out requests to my teams, like the
-    /// review-requests skill.
+    /// GitHub search query. The reviews tab has PRs whose review is requested from me, or that
+    /// I reviewed (GitHub drops the request once I review, so a PR would vanish while its author
+    /// answers). `user-review-requested` leaves out requests to my teams, like the review-requests
+    /// skill.
     pub fn search(self) -> &'static str {
         match self {
             Tab::Authored => "is:pr is:open archived:false sort:updated-desc author:@me",
             Tab::Assigned => "is:pr is:open archived:false sort:updated-desc assignee:@me",
-            Tab::ReviewRequested => "is:pr is:open archived:false sort:updated-desc user-review-requested:@me",
+            Tab::ReviewRequested => {
+                "is:pr is:open archived:false sort:updated-desc (user-review-requested:@me OR reviewed-by:@me) -author:@me"
+            }
         }
     }
 

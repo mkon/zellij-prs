@@ -2,11 +2,14 @@
 
 A Zellij plugin showing your open GitHub pull requests, in three tabs:
 
-| tab              | search                          |
-|------------------|---------------------------------|
-| Authored         | `author:@me`                    |
-| Assigned         | `assignee:@me`                  |
-| Review requested | `user-review-requested:@me`     |
+| tab      | search                                                           |
+|----------|------------------------------------------------------------------|
+| Authored | `author:@me`                                                     |
+| Assigned | `assignee:@me`                                                   |
+| Reviews  | `(user-review-requested:@me OR reviewed-by:@me) -author:@me`     |
+
+Reviews has the PRs you reviewed too, not only those waiting for your review: GitHub drops your
+review request once you review, and the PR should stay in sight while its author answers.
 
 Each row shows the PR (`repo#number`, a link), title, author (not in Authored), review decision,
 CI rollup of the head commit, merge state (draft, conflicts, behind, ready, blocked) and the last
