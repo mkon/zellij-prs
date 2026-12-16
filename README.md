@@ -68,6 +68,7 @@ cargo test --target "$(rustc --print host-tuple)"
 | `open_command`   | Command that opens a PR URL (default `open`)                                 |
 | `size`           | Width and height of the floating pane in percent, centred (default `80`; `default` keeps Zellij's size) |
 | `width`, `height` | Width or height alone, in percent or `default` (default: `size`)            |
+| `merge_methods`  | Comma-separated merge methods for `M`, most preferred first; the first one the repository allows is used (default `squash,merge,rebase`) |
 | `command_<key>`  | Shell command run for the selected PR on `<key>` (see Actions)               |
 | `label_<key>`    | Name of that command in the help line (default: the command)                 |
 
@@ -99,7 +100,7 @@ background instance when location and settings match.
 `command_<key>` binds a one-character key to a shell command for the selected PR, run with
 `sh -c` from the home folder. These placeholders are filled in, each quoted for the shell (so
 don't quote them again): `{owner}`, `{repo}`, `{number}`, `{url}`, `{branch}`, `{author}`,
-`{title}`. The plugin's own keys (`q r o h j k l g G 1 2 3`) can't be bound. When the command
+`{title}`. The plugin's own keys (`q r o u M h j k l g G 1 2 3`) can't be bound. When the command
 fails, its last line of output is shown.
 
 ```kdl
@@ -114,6 +115,13 @@ label_a "approve"
 | `←`/`→`, `h`/`l`, `Tab`/`Shift Tab`, `1`–`3` | switch tab    |
 | `↑`/`↓`, `j`/`k`, `PageUp`/`PageDown`, `g`/`G` | move        |
 | `Enter`, `o`, click on the selected row | open the PR in the browser |
+| `u`                         | update the PR's branch with its base branch (a merge commit) |
+| `M`                         | merge the PR, without asking again (see below) |
 | `r`                         | refresh now                    |
 | `q`, `Esc`                  | hide (keeps the data)          |
 | a `command_<key>` key       | run that action for the PR     |
+
+`M` runs `gh pr merge` with the first of `merge_methods` that the repository's settings allow. In a
+repository with a merge queue, GitHub queues the PR (or turns on auto-merge while checks are still
+running) and the queue decides the method. GitHub's reason is shown when it refuses the merge, and
+the lists are fetched again after a successful `u` or `M`.

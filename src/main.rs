@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use zellij_tile::prelude::*;
 
-use prs::{Pr, QUERY, Tab, Tone, fill, fit_widths, parse, truncate, truncate_keeping};
+use prs::{MergeMethod, Pr, QUERY, Tab, Tone, fill, fit_widths, parse, truncate, truncate_keeping};
 
 /// Context keys of `run_command`; results come back asynchronously with the same context.
 const COMMAND: &str = "command";
@@ -14,10 +14,13 @@ const TAB: &str = "tab";
 const SEARCH: &str = "search";
 const OPEN: &str = "open";
 const ACTION: &str = "action";
+/// A built-in command that changes the PR, so the lists are fetched again after it.
+const CHANGE: &str = "change";
 const LABEL: &str = "label";
+const REFERENCE: &str = "reference";
 
 /// Keys the plugin uses itself; `command_<key>` can't take them.
-const RESERVED_KEYS: &str = "qrohjklgG123";
+const RESERVED_KEYS: &str = "qrouMhjklgG123";
 
 /// A command run for the selected PR on a key, from `command_<key>` and `label_<key>`.
 struct Action {
@@ -83,6 +86,8 @@ struct State {
     /// Command that opens a URL in the browser.
     open_command: String,
     actions: Vec<Action>,
+    /// Merge methods in order of preference; the first one the repository allows is used.
+    merge_methods: Vec<MergeMethod>,
 
     permissions_granted: bool,
     me: String,
@@ -114,6 +119,7 @@ impl Default for State {
             refresh_seconds: DEFAULT_REFRESH_SECONDS,
             open_command: "open".to_owned(),
             actions: vec![],
+            merge_methods: MergeMethod::ALL.to_vec(),
             permissions_granted: false,
             me: String::new(),
             tab: Tab::Authored,
@@ -160,6 +166,15 @@ impl ZellijPlugin for State {
         }
         if let Some(command) = setting("open_command") {
             self.open_command = command;
+        }
+        if let Some(methods) = setting("merge_methods") {
+            match MergeMethod::parse_list(&methods) {
+                Ok(methods) => self.merge_methods = methods,
+                Err(name) => {
+                    self.notice =
+                        Some(format!("Ignoring merge_methods: {name:?} is not one of squash, merge and rebase"));
+                }
+            }
         }
         for (key, command) in &configuration {
             let Some(name) = key.strip_prefix("command_") else { continue };
@@ -258,7 +273,7 @@ impl ZellijPlugin for State {
         for action in &self.actions {
             help.push_str(&format!(" · {} {}", action.key, action.label));
         }
-        help.push_str(" · r refresh · q close");
+        help.push_str(" · u update · M merge · r refresh · q close");
         print_text_with_coordinates(Text::from(&help).dim_all(), 1, rows.saturating_sub(1), Some(width), None);
         let tab = &self.tabs[self.tab.index()];
         if let (Some(error), Some(_)) = (&tab.error, &tab.prs) {
@@ -444,7 +459,15 @@ impl State {
             Some(OPEN) if exit_code != Some(0) => {
                 self.notice = Some(format!("Could not open the PR: {}", last_line(&stderr)));
             }
-            Some(ACTION) if exit_code != Some(0) => {
+            Some(CHANGE) if exit_code == Some(0) => {
+                let field = |key: &str| context.get(key).map(String::as_str).unwrap_or_default();
+                // "accepted": with a merge queue the PR is only queued, not merged yet.
+                self.notice = Some(format!("{}: {} accepted", field(REFERENCE), field(LABEL)));
+                for tab in Tab::ALL {
+                    self.fetch(tab, true);
+                }
+            }
+            Some(ACTION | CHANGE) if exit_code != Some(0) => {
                 let label = context.get(LABEL).map(String::as_str).unwrap_or("command");
                 let reason = match last_line(&stderr) {
                     "" => last_line(&stdout),
@@ -644,6 +667,42 @@ impl State {
         true
     }
 
+    /// Run `gh pr <arguments> <url>` for a PR, then fetch the lists again.
+    fn change_pr(&mut self, pr: &Pr, label: String, arguments: &[&str]) {
+        let reference = pr.reference();
+        self.notice = Some(format!("{reference}: {label}…"));
+        let context = BTreeMap::from([
+            (COMMAND.to_owned(), CHANGE.to_owned()),
+            (LABEL.to_owned(), label),
+            (REFERENCE.to_owned(), reference),
+        ]);
+        run_command(&[&["gh", "pr"], arguments, &[&pr.url]].concat(), context);
+    }
+
+    fn selected_pr(&self) -> Option<Pr> {
+        self.current_prs().get(self.tabs[self.tab.index()].selected).cloned()
+    }
+
+    /// Merge the base branch into the selected PR's branch.
+    fn update_selected(&mut self) -> bool {
+        let Some(pr) = self.selected_pr() else { return false };
+        self.change_pr(&pr, "update".to_owned(), &["update-branch"]);
+        true
+    }
+
+    /// Merge the selected PR with the first preferred method its repository allows.
+    fn merge_selected(&mut self) -> bool {
+        let Some(pr) = self.selected_pr() else { return false };
+        match pr.merge_method(&self.merge_methods) {
+            Some(method) => {
+                let flag = format!("--{}", method.name());
+                self.change_pr(&pr, format!("merge ({})", method.name()), &["merge", &flag]);
+            }
+            None => self.notice = Some(format!("{} allows none of the configured merge_methods", pr.repo)),
+        }
+        true
+    }
+
     fn handle_key(&mut self, key: KeyWithModifier) -> bool {
         let page = self.body_height.max(1) as isize;
         if key.is_key_with_shift_modifier(BareKey::Tab) {
@@ -670,6 +729,8 @@ impl State {
             BareKey::Home | BareKey::Char('g') => self.move_selection(isize::MIN / 2),
             BareKey::End | BareKey::Char('G') => self.move_selection(isize::MAX / 2),
             BareKey::Enter | BareKey::Char('o') => self.open_selected(),
+            BareKey::Char('u') => self.update_selected(),
+            BareKey::Char('M') => self.merge_selected(),
             BareKey::Char(c) if self.actions.iter().any(|a| a.key == c) => self.run_action(c),
             BareKey::Char('r') => {
                 for tab in Tab::ALL {

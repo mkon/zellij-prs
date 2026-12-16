@@ -14,8 +14,8 @@ query($q: String!) {
   search(query: $q, type: ISSUE_ADVANCED, first: 50) {
     nodes {
       ... on PullRequest {
-        number title url isDraft mergeable mergeStateStatus reviewDecision headRefName
-        repository { name owner { login } }
+        number title url state isDraft mergeable mergeStateStatus reviewDecision headRefName
+        repository { name owner { login } mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed }
         author { __typename login }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
         timelineItems(last: 10, itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW, PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT, REVIEW_REQUESTED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
@@ -77,6 +77,36 @@ impl Tab {
     }
 }
 
+/// A way to merge a PR; `name` is both the setting's value and gh's flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeMethod {
+    Squash,
+    Merge,
+    Rebase,
+}
+
+impl MergeMethod {
+    /// In the order they are preferred by default.
+    pub const ALL: [MergeMethod; 3] = [MergeMethod::Squash, MergeMethod::Merge, MergeMethod::Rebase];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MergeMethod::Squash => "squash",
+            MergeMethod::Merge => "merge",
+            MergeMethod::Rebase => "rebase",
+        }
+    }
+
+    /// A comma-separated list of methods, most preferred first. The error is the unknown name.
+    pub fn parse_list(list: &str) -> Result<Vec<MergeMethod>, String> {
+        list.split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| MergeMethod::ALL.into_iter().find(|m| m.name() == name).ok_or_else(|| name.to_owned()))
+            .collect()
+    }
+}
+
 /// How a cell should be coloured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -101,6 +131,8 @@ pub struct Pr {
     pub mergeable: Option<String>,
     pub merge_state: Option<String>,
     pub last_action: Option<Action>,
+    /// Merge methods the repository allows.
+    pub merge_methods: Vec<MergeMethod>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,6 +145,11 @@ pub struct Action {
 impl Pr {
     pub fn reference(&self) -> String {
         format!("{}#{}", self.repo, self.number)
+    }
+
+    /// The first of `preferred` that the repository allows.
+    pub fn merge_method(&self, preferred: &[MergeMethod]) -> Option<MergeMethod> {
+        preferred.iter().copied().find(|m| self.merge_methods.contains(m))
     }
 
     pub fn review_cell(&self) -> (String, Tone) {
@@ -189,6 +226,7 @@ struct Node {
     number: Option<u64>,
     title: Option<String>,
     url: Option<String>,
+    state: Option<String>,
     is_draft: Option<bool>,
     mergeable: Option<String>,
     merge_state_status: Option<String>,
@@ -206,9 +244,27 @@ struct Login {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Repository {
     name: String,
     owner: Option<Login>,
+    #[serde(default)]
+    merge_commit_allowed: bool,
+    #[serde(default)]
+    squash_merge_allowed: bool,
+    #[serde(default)]
+    rebase_merge_allowed: bool,
+}
+
+impl Repository {
+    fn merge_methods(&self) -> Vec<MergeMethod> {
+        let allowed = |method: &MergeMethod| match method {
+            MergeMethod::Squash => self.squash_merge_allowed,
+            MergeMethod::Merge => self.merge_commit_allowed,
+            MergeMethod::Rebase => self.rebase_merge_allowed,
+        };
+        MergeMethod::ALL.into_iter().filter(allowed).collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -379,6 +435,10 @@ pub fn parse(json: &str, ignore_authors: &[String]) -> Result<(String, Vec<Pr>),
         .into_iter()
         .flatten()
         .filter_map(|node| {
+            // The search index lags behind, so a PR merged just now can still be found as open.
+            if node.state.as_deref().is_some_and(|state| state != "OPEN") {
+                return None;
+            }
             let author = node.author?;
             if author.is_bot() || ignore_authors.iter().any(|a| a.eq_ignore_ascii_case(&author.login)) {
                 return None;
@@ -394,6 +454,7 @@ pub fn parse(json: &str, ignore_authors: &[String]) -> Result<(String, Vec<Pr>),
                 .filter_map(|event| event.action(ignore_authors))
                 .max_by(|a, b| a.at.cmp(&b.at));
             let repository = node.repository?;
+            let merge_methods = repository.merge_methods();
             Some(Pr {
                 owner: repository.owner.map(|o| o.login).unwrap_or_default(),
                 repo: repository.name,
@@ -412,6 +473,7 @@ pub fn parse(json: &str, ignore_authors: &[String]) -> Result<(String, Vec<Pr>),
                 mergeable: node.mergeable,
                 merge_state: node.merge_state_status,
                 last_action,
+                merge_methods,
             })
         })
         .collect();
@@ -621,6 +683,32 @@ mod tests {
         assert_eq!(fill("echo {title}", &pr), "echo 'It'\\''s a \"title\"; rm -rf /'");
         pr.branch = "{title}".into();
         assert_eq!(fill("git switch {branch} # {unknown}", &pr), "git switch '{title}' # {unknown}");
+    }
+
+    #[test]
+    fn leaves_out_merged_prs_the_search_still_finds() {
+        let merged = SAMPLE.replace(r#""isDraft":false"#, r#""isDraft":false,"state":"MERGED""#);
+        let numbers = |json: &str| parse(json, &[]).unwrap().1.iter().map(|p| p.number).collect::<Vec<_>>();
+        assert_eq!(numbers(SAMPLE), [6399, 8]);
+        assert_eq!(numbers(&merged), [8]);
+    }
+
+    #[test]
+    fn picks_the_first_merge_method_the_repository_allows() {
+        let json = SAMPLE.replace(
+            r#"{"name":"backend"}"#,
+            r#"{"name":"backend","mergeCommitAllowed":true,"squashMergeAllowed":false,"rebaseMergeAllowed":true}"#,
+        );
+        let pr = parse(&json, &[]).unwrap().1.remove(0);
+        assert_eq!(pr.merge_method(&MergeMethod::ALL), Some(MergeMethod::Merge));
+        assert_eq!(pr.merge_method(&[MergeMethod::Rebase, MergeMethod::Merge]), Some(MergeMethod::Rebase));
+        assert_eq!(pr.merge_method(&[MergeMethod::Squash]), None);
+    }
+
+    #[test]
+    fn parses_merge_method_lists() {
+        assert_eq!(MergeMethod::parse_list("rebase, squash"), Ok(vec![MergeMethod::Rebase, MergeMethod::Squash]));
+        assert_eq!(MergeMethod::parse_list("squash,mergem"), Err("mergem".to_owned()));
     }
 
     #[test]
