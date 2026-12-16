@@ -508,6 +508,40 @@ pub fn truncate(text: &str, width: usize) -> String {
     out
 }
 
+/// Cut `text` to `width` characters, shortening only the part before the last `keep` (such as
+/// "#123" or " · 2h"), so that part stays readable.
+pub fn truncate_keeping(text: &str, keep: &str, width: usize) -> String {
+    match text.rfind(keep) {
+        Some(at) if text.chars().count() > width => {
+            let suffix = &text[at..];
+            let room = width.saturating_sub(suffix.chars().count());
+            if room == 0 {
+                return truncate(text, width);
+            }
+            format!("{}{suffix}", truncate(&text[..at], room))
+        }
+        _ => truncate(text, width),
+    }
+}
+
+/// Shrink `widths` until they add up to at most `budget`, one character at a time from the
+/// widest column, none below its entry in `minimums`.
+pub fn fit_widths(widths: &mut [usize], minimums: &[usize], budget: usize) {
+    while widths.iter().sum::<usize>() > budget {
+        let widest = widths
+            .iter()
+            .zip(minimums)
+            .enumerate()
+            .filter(|(_, (width, minimum))| width > minimum)
+            .max_by_key(|(_, (width, _))| **width)
+            .map(|(i, _)| i);
+        match widest {
+            Some(i) => widths[i] -= 1,
+            None => return,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,6 +627,23 @@ mod tests {
     fn truncates_with_an_ellipsis() {
         assert_eq!(truncate("abcdef", 4), "abc…");
         assert_eq!(truncate("abc", 4), "abc");
+    }
+
+    #[test]
+    fn truncates_keeping_the_suffix() {
+        assert_eq!(truncate_keeping("kaia-core-correction-frontend#242", "#", 12), "kaia-co…#242");
+        assert_eq!(truncate_keeping("alice requested backend-team · 2h", " · ", 16), "alice requ… · 2h");
+        assert_eq!(truncate_keeping("backend#1", "#", 20), "backend#1");
+        assert_eq!(truncate_keeping("abcdef", "#", 4), "abc…");
+    }
+
+    #[test]
+    fn shrinks_the_widest_columns_first() {
+        let mut widths = [33, 10, 30];
+        fit_widths(&mut widths, &[12, 8, 16], 60);
+        assert_eq!(widths, [25, 10, 25]);
+        fit_widths(&mut widths, &[12, 8, 16], 10);
+        assert_eq!(widths, [12, 8, 16]);
     }
 
     #[test]

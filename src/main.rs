@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use zellij_tile::prelude::*;
 
-use prs::{Pr, QUERY, Tab, Tone, fill, parse, truncate};
+use prs::{Pr, QUERY, Tab, Tone, fill, fit_widths, parse, truncate, truncate_keeping};
 
 /// Context keys of `run_command`; results come back asynchronously with the same context.
 const COMMAND: &str = "command";
@@ -31,6 +31,10 @@ const DEFAULT_REFRESH_SECONDS: i64 = 300;
 /// How often the cache is checked for another session's results and for staleness.
 const POLL_SECONDS: f64 = 30.0;
 const MIN_TITLE_WIDTH: usize = 12;
+/// Narrowest the PR, author and last-action columns get when the pane is too narrow for all.
+const MIN_REFERENCE_WIDTH: usize = 12;
+const MIN_AUTHOR_WIDTH: usize = 8;
+const MIN_ACTION_WIDTH: usize = 16;
 
 /// A table row's cells except the title: reference, author, review/CI/merge status, last action.
 type Row = (String, Option<String>, [(String, Tone); 3], String);
@@ -519,18 +523,34 @@ impl State {
         let column_width = |header: &str, cell: &dyn Fn(&Row) -> usize| {
             rows.iter().map(cell).max().unwrap_or(0).max(header.chars().count())
         };
-        let mut fixed = column_width("PR", &|r| r.0.chars().count())
-            + column_width("Review", &|r| r.2[0].0.chars().count())
+        let status = column_width("Review", &|r| r.2[0].0.chars().count())
             + column_width("CI", &|r| r.2[1].0.chars().count())
-            + column_width("Merge", &|r| r.2[2].0.chars().count())
-            + column_width("Last action", &|r| r.3.chars().count());
-        let mut columns = 6;
-        if show_author {
-            fixed += column_width("Author", &|r| r.1.as_deref().map_or(0, |a| a.chars().count()));
-            columns += 1;
-        }
+            + column_width("Merge", &|r| r.2[2].0.chars().count());
+        // PR, author and last action, which shrink when the pane is narrow.
+        let mut widths = [
+            column_width("PR", &|r| r.0.chars().count()),
+            if show_author { column_width("Author", &|r| r.1.as_deref().map_or(0, |a| a.chars().count())) } else { 0 },
+            column_width("Last action", &|r| r.3.chars().count()),
+        ];
+        let columns = if show_author { 7 } else { 6 };
         // Zellij reserves a space after every column, the last one too, and drops a column that
         // doesn't fit whole; one more cell of slack keeps the last column clear of the edge.
+        let budget = width.saturating_sub(status + columns + 1 + MIN_TITLE_WIDTH);
+        let minimums = [MIN_REFERENCE_WIDTH, widths[1].min(MIN_AUTHOR_WIDTH), MIN_ACTION_WIDTH];
+        fit_widths(&mut widths, &minimums, budget);
+        let [reference_width, author_width, action_width] = widths;
+        let rows: Vec<Row> = rows
+            .into_iter()
+            .map(|(reference, author, status, action)| {
+                (
+                    truncate_keeping(&reference, "#", reference_width),
+                    author.map(|a| truncate(&a, author_width)),
+                    status,
+                    truncate_keeping(&action, " · ", action_width),
+                )
+            })
+            .collect();
+        let fixed = status + widths.iter().sum::<usize>();
         let title_width = width.saturating_sub(fixed + columns + 1).max(MIN_TITLE_WIDTH);
 
         let mut header = vec!["PR", "Title"];
